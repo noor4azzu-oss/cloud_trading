@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.env
+venv/
+ENV/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# MT5
+command.txt
+response.txt
+heartbeat.txt
+guardian_state.bin
+*.log
+MQL5/Files/SHOTS/
+
+# IDE
+.vscode/
+.idea/
