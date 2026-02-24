@@ -1,1 +1,4 @@
 pyTelegramBotAPI
+pandas
+mplfinance
+python-dotenv

@@ -46,6 +46,9 @@ input group "=== Time Filter ==="
 input string StartTime = "00:00";        // Start Trading (Server Time)
 input string EndTime   = "23:59";        // Stop Trading (Server Time)
 
+input group "=== Expert Settings ==="
+input int    MagicNumber = 112233;       // EA Magic Number
+
 // --- GLOBALS ---
 string commandFile  = "command.txt";
 string responseFile  = "response.txt";
@@ -137,6 +140,35 @@ void OnTimer()
    WriteHeartbeat();
    CheckDailyReset();
    CheckForCommand();
+  }
+
+//+------------------------------------------------------------------+
+//| Transaction monitoring for Receipts                              |
+//+------------------------------------------------------------------+
+void OnTradeTransaction(const MqlTradeTransaction &trans, 
+                        const MqlTradeRequest &request, 
+                        const MqlTradeResult &result)
+  {
+   // We care about closed deals
+   if(trans.type == TRADE_TRANSACTION_DEAL_ADD)
+     {
+      long deal_entry = 0;
+      if(HistoryDealGetInteger(trans.deal, DEAL_ENTRY, deal_entry))
+        {
+         if(deal_entry == DEAL_ENTRY_OUT || deal_entry == DEAL_ENTRY_INOUT)
+           {
+            // A position was closed (fully or partially)
+            string sym = HistoryDealGetString(trans.deal, DEAL_SYMBOL);
+            double vol = HistoryDealGetDouble(trans.deal, DEAL_VOLUME);
+            double profit = HistoryDealGetDouble(trans.deal, DEAL_PROFIT);
+            double price = HistoryDealGetDouble(trans.deal, DEAL_PRICE);
+            
+            // Format: RECEIPT|SYMBOL|VOL|PROFIT|PRICE
+            string msg = "RECEIPT|" + sym + "|" + DoubleToString(vol, 2) + "|" + DoubleToString(profit, 2) + "|" + DoubleToString(price, 5);
+            SendResponse(msg);
+           }
+        }
+     }
   }
 
 //+------------------------------------------------------------------+
@@ -282,6 +314,17 @@ void ProcessCommand(string cmd)
       if(count >= 3) ModifyTP(StringToInteger(parts[1]), StringToDouble(parts[2]));
       return;
    }
+   
+   if(action == "CHART") {
+      // CHART|SYMBOL|TIMEFRAME|COUNT
+      if(count >= 4) {
+         string sym = parts[1];
+         int tf = (int)StringToInteger(parts[2]);
+         int bars = (int)StringToInteger(parts[3]);
+         SendChartData(sym, tf, bars);
+      }
+      return;
+   }
 
    // --- TRADE COMMAND ---
    // Format: TRADE|ACTION|SYMBOL|SL|TP|VOL|MODE
@@ -380,7 +423,7 @@ void ExecuteTradeV2(string symbol, ENUM_ORDER_TYPE type, double inputSL, double 
    request.price  = NormalizeDouble(price, digits);
    request.sl     = NormalizeDouble(finalSL, digits);
    request.tp     = NormalizeDouble(finalTP, digits);
-   request.magic  = 112233;
+   request.magic  = MagicNumber;
    request.deviation = Slippage;
    request.comment = "NoorV4";
    
@@ -570,8 +613,9 @@ void SendPositions()
          long type = PositionGetInteger(POSITION_TYPE);
          double vol = PositionGetDouble(POSITION_VOLUME);
          double profit = PositionGetDouble(POSITION_PROFIT);
+         double currentPrice = PositionGetDouble(POSITION_PRICE_CURRENT);
          string dir = (type == POSITION_TYPE_BUY) ? "BUY" : "SELL";
-         string line = IntegerToString(t) + "," + sym + "," + dir + "," + DoubleToString(vol, 2) + "," + DoubleToString(profit, 2);
+         string line = IntegerToString(t) + "," + sym + "," + dir + "," + DoubleToString(vol, 2) + "," + DoubleToString(profit, 2) + "," + DoubleToString(currentPrice, (int)SymbolInfoInteger(sym, SYMBOL_DIGITS));
          if(i > 0) output += ";";
          output += line;
       }
@@ -588,4 +632,43 @@ void CaptureChart(string symbol, string tag)
       Print("📸 Saved: ", filename);
    else
       Print("❌ Shot Failed: ", GetLastError());
+}
+
+void SendChartData(string symbol, int timeframe, int count)
+{
+   ENUM_TIMEFRAMES tf = PERIOD_M15;
+   if(timeframe == 1) tf = PERIOD_M1;
+   else if(timeframe == 5) tf = PERIOD_M5;
+   else if(timeframe == 15) tf = PERIOD_M15;
+   else if(timeframe == 30) tf = PERIOD_M30;
+   else if(timeframe == 60) tf = PERIOD_H1;
+   else if(timeframe == 240) tf = PERIOD_H4;
+   else if(timeframe == 1440) tf = PERIOD_D1;
+   else tf = (ENUM_TIMEFRAMES)timeframe;
+
+   MqlRates rates[];
+   ArraySetAsSeries(rates, true);
+   int copied = CopyRates(symbol, tf, 0, count, rates);
+   
+   if(copied > 0)
+     {
+      string output = "CHART_DATA|" + symbol + "|" + IntegerToString(timeframe) + "|";
+      for(int i = 0; i < copied; i++)
+        {
+         // Order: time,open,high,low,close
+         string line = TimeToString(rates[i].time, TIME_DATE|TIME_MINUTES) + "," + 
+                       DoubleToString(rates[i].open, 5) + "," + 
+                       DoubleToString(rates[i].high, 5) + "," + 
+                       DoubleToString(rates[i].low, 5) + "," + 
+                       DoubleToString(rates[i].close, 5);
+         
+         if(i > 0) output += ";";
+         output += line;
+        }
+      SendResponse(output);
+     }
+   else
+     {
+      SendResponse("❌ CHART_FAIL|" + symbol);
+     }
 }

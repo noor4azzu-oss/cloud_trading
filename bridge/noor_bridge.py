@@ -11,32 +11,60 @@ Features:
 """
 
 import telebot
-from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
+from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton, BotCommand
 import os
 import sys
 import time
 import logging
 import signal
 import threading
+import pandas as pd
+import mplfinance as mpf
+import matplotlib
+matplotlib.use('Agg') # Headless mode for VPS
+from io import BytesIO
+from datetime import datetime
 from logging.handlers import RotatingFileHandler
+from dotenv import load_dotenv
+
+# Load environment variables from .env if it exists
+load_dotenv()
 
 # ═══════════════════════════════════════════════════════════════
 # CONFIGURATION
 # ═══════════════════════════════════════════════════════════════
 
-TOKEN = os.environ.get("BOT_TOKEN", "YOUR_TELEGRAM_BOT_TOKEN")
-ALLOWED_USER_ID = int(os.environ.get("NOOR_USER_ID", "0")) # Replace with your Telegram User ID
+TOKEN = os.environ.get("BOT_TOKEN")
+_user_id_str = os.environ.get("NOOR_USER_ID")
+ALLOWED_USER_ID = int(_user_id_str) if _user_id_str else None
+
+if not TOKEN or not ALLOWED_USER_ID:
+    print("❌ ERROR: BOT_TOKEN and NOOR_USER_ID must be set in the .env file.")
+    sys.exit(1)
 
 TRADING_SYMBOLS = ["XAUUSD", "BTCUSD", "ETHUSD", "EURUSD", "GBPUSD", "US30", "NAS100"]
 
+# Path detection for MT5 Common Files
 appdata = os.getenv("APPDATA")
 if appdata:
+    # Windows standard path
     MT5_FILES_PATH = os.path.join(appdata, "MetaQuotes", "Terminal", "Common", "Files")
 else:
-    MT5_FILES_PATH = os.environ.get(
-        "MT5_FILES_PATH",
-        r"C:\Users\Administrator\AppData\Roaming\MetaQuotes\Terminal\Common\Files",
-    )
+    # Fallback/Linux/Manual path
+    MT5_FILES_PATH = os.environ.get("MT5_FILES_PATH")
+    if not MT5_FILES_PATH:
+        # Default for Windows if APPDATA is weirdly missing
+        MT5_FILES_PATH = r"C:\Users\Administrator\AppData\Roaming\MetaQuotes\Terminal\Common\Files"
+        if not os.path.exists(MT5_FILES_PATH):
+             # For Linux VPS, users often use a relative path or a specific home dir
+             MT5_FILES_PATH = os.path.join(os.getcwd(), "mt5_files")
+
+if not os.path.exists(MT5_FILES_PATH):
+    try:
+        os.makedirs(MT5_FILES_PATH, exist_ok=True)
+        print(f"Created MT5 directory: {MT5_FILES_PATH}")
+    except:
+        print(f"Warning: Could not create/access MT5 path: {MT5_FILES_PATH}")
 
 POLL_INTERVAL = 1.0
 
@@ -54,7 +82,23 @@ logger.addHandler(handler)
 # TELEGRAM BOT & STATE
 # ═══════════════════════════════════════════════════════════════
 
+# Check Token
+if not TOKEN:
+    logger.error("❌ Invalid BOT_TOKEN. Please set it in .env or your environment variables.")
+    sys.exit(1)
+
+logger.info(f"Initializing bot with token: {TOKEN[:10]}...")
 bot = telebot.TeleBot(TOKEN, parse_mode="Markdown")
+
+# Register Bot Commands Menu
+try:
+    bot.set_my_commands([
+        BotCommand("start", "Show the main trading terminal menu"),
+        BotCommand("chart", "Generate a live chart (e.g., /chart XAUUSD 15)"),
+        BotCommand("help", "Show the main trading terminal menu")
+    ])
+except Exception as e:
+    logger.error(f"Failed to set bot commands: {e}")
 
 # State Management
 # { chat_id: { 'step': str, 'symbol': str, 'action': str, 'sl': float, 'tp': float, 'vol': float, 'mode': str } }
@@ -156,6 +200,23 @@ def send_welcome(message):
 # ... (callbacks) ...
 
 
+
+@bot.message_handler(commands=["chart"])
+def send_chart(message):
+    if message.from_user.id != ALLOWED_USER_ID: return
+    
+    parts = message.text.split()
+    if len(parts) < 2:
+        bot.send_message(message.chat.id, "❌ Usage: `/chart [SYMBOL] [TIMEFRAME]`\nExample: `/chart XAUUSD 15`")
+        return
+        
+    symbol = parts[1].upper()
+    tf = parts[2] if len(parts) > 2 else "15" # Default 15M
+    
+    # Send Command to MT5: CHART|SYMBOL|TF|BARS
+    # We request 60 bars for a decent chart view
+    send_command_to_mt5(f"CHART|{symbol}|{tf}|60")
+    bot.send_message(message.chat.id, f"📈 Requesting {symbol} {tf}m chart from MT5...")
 
 @bot.callback_query_handler(func=lambda call: True)
 def handle_query(call):
@@ -372,6 +433,12 @@ def monitor_mt5():
                         update_dashboard(content)
                     elif content.startswith("ALERT:"):
                         parse_and_send_alert(content)
+                    elif content.startswith("RECEIPT|"):
+                        parse_and_send_receipt(content)
+                    elif content.startswith("CHART_DATA|"):
+                        parse_and_send_chart(content)
+                    elif content.startswith("❌ CHART_FAIL|"):
+                        bot.send_message(ALLOWED_USER_ID, f"❌ Failed to fetch chart data: {content.split('|')[1]}")
                     else:
                         bot.send_message(ALLOWED_USER_ID, f"💠 *MT5:*\n{content}")
 
@@ -401,18 +468,19 @@ def update_dashboard(raw_data):
         keyboard = InlineKeyboardMarkup()
         
         for pos in positions:
-            # TICKET,SYMBOL,DIR,VOL,PROFIT
+            # TICKET,SYMBOL,DIR,VOL,PROFIT,CURRENT_PRICE
             parts = pos.split(",")
-            if len(parts) >= 5:
+            if len(parts) >= 6:
                 ticket = parts[0]
                 symbol = parts[1]
                 direction = parts[2]
                 vol = parts[3]
                 profit = float(parts[4])
+                current_price = parts[5]
                 total_pnl += profit
                 
                 icon = "🟢" if profit >= 0 else "🔴"
-                msg += f"{icon} *{symbol}* {direction} {vol}L | ${profit:.2f}\n"
+                msg += f"{icon} *{symbol}* {direction} {vol}L | ${profit:.2f} | 💰 {current_price}\n"
                 
                 # Add Manage Button
                 # V5.1 Change: Added direct "Close X" button
@@ -469,6 +537,88 @@ def parse_and_send_alert(raw_data):
     except Exception as e:
         logger.error(f"Alert Parse Error: {e}")
 
+def parse_and_send_receipt(raw_data):
+    try:
+        # Format: RECEIPT|SYMBOL|VOL|PROFIT|PRICE
+        parts = raw_data.split("|")
+        symbol = parts[1]
+        vol = float(parts[2])
+        profit = float(parts[3])
+        price = parts[4]
+        
+        icon = "🟢" if profit > 0 else "🔴" if profit < 0 else "⚪️"
+        result_text = "PROFIT" if profit > 0 else "LOSS" if profit < 0 else "BREAKEVEN"
+        
+        msg = (f"🧾 *TRADE RECEIPT* {icon}\n\n"
+               f"*{symbol}* closed ({vol} Lots)\n"
+               f"Price: {price}\n"
+               f"Result: {result_text}\n"
+               f"PnL: *${profit:.2f}*\n")
+               
+        bot.send_message(ALLOWED_USER_ID, msg)
+    except Exception as e:
+        logger.error(f"Receipt Parse Error: {e}")
+
+def parse_and_send_chart(raw_data):
+    try:
+        # Format: CHART_DATA|SYMBOL|TF|time,o,h,l,c;time,o,h,l,c...
+        parts = raw_data.split("|")
+        symbol = parts[1]
+        tf = parts[2]
+        data_str = parts[3]
+        
+        if not data_str:
+            bot.send_message(ALLOWED_USER_ID, "❌ Received empty chart data.")
+            return
+
+        candles = data_str.split(";")
+        
+        # Build list for pandas
+        parsed_data = []
+        for c in candles:
+            c_parts = c.split(",")
+            if len(c_parts) == 5:
+                dt_str = c_parts[0]
+                # Format from MT5: yyyy.mm.dd hh:mi (TIME_DATE|TIME_MINUTES)
+                # Ensure we parse it correctly
+                dt = datetime.strptime(dt_str, "%Y.%m.%d %H:%M")
+                o = float(c_parts[1])
+                h = float(c_parts[2])
+                l = float(c_parts[3])
+                c_close = float(c_parts[4])
+                parsed_data.append([dt, o, h, l, c_close])
+                
+        if not parsed_data:
+            return
+            
+        # Create DataFrame
+        df = pd.DataFrame(parsed_data, columns=['Date', 'Open', 'High', 'Low', 'Close'])
+        df.set_index('Date', inplace=True)
+        
+        # Generate Chart using mplfinance
+        # We save it to a BytesIO object so we don't need to touch the disk
+        buf = BytesIO()
+        
+        # Style customization for a clean, professional look
+        mc = mpf.make_marketcolors(up='g', down='r', edge='inherit', wick='inherit', volume='in')
+        s  = mpf.make_mpf_style(marketcolors=mc, gridstyle=':', figcolor='#2B2B2B', facecolor='#1E1E1E', 
+                                rc={'text.color': 'white', 'axes.labelcolor': 'white', 
+                                    'xtick.color': 'white', 'ytick.color': 'white'})
+        
+        # Plot and save to buffer
+        mpf.plot(df, type='candle', style=s, title=f"{symbol} ({tf}M)",
+                 savefig=dict(fname=buf, dpi=120, bbox_inches='tight'),
+                 show_nontrading=False)
+        
+        buf.seek(0)
+        
+        # Send to telegram
+        bot.send_photo(ALLOWED_USER_ID, photo=buf, caption=f"📈 {symbol} {tf}m Chart")
+        
+    except Exception as e:
+        logger.error(f"Chart parse error: {e}")
+        bot.send_message(ALLOWED_USER_ID, "❌ Error generating chart image.")
+
 
 # ═══════════════════════════════════════════════════════════════
 # MAIN
@@ -502,5 +652,8 @@ if __name__ == "__main__":
     refresh_thread = threading.Thread(target=auto_refresh, daemon=True)
     refresh_thread.start()
 
-    logger.info(f"Noor Bridge v5.0 Started. Allowed User: {ALLOWED_USER_ID}")
+    logger.info(f"🚀 Noor Bridge v5.1 Started!")
+    logger.info(f"👤 Allowed User: {ALLOWED_USER_ID}")
+    logger.info(f"📂 MT5 Path: {MT5_FILES_PATH}")
+    
     bot.infinity_polling(allowed_updates=["message", "callback_query"])
